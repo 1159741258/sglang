@@ -703,6 +703,7 @@ class Scheduler(
                     self.tp_worker.model_runner.forward_stream
                 )
                 cache_controller.forward_on_fence_stream = self.enable_overlap
+        self.maybe_init_retraction_backup_fence()
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
 
@@ -1384,6 +1385,36 @@ class Scheduler(
                 f"{'available_cpu_mem' if self.device == 'cpu' else 'available_gpu_mem'}="
                 f"{self.startup_available_gpu_memory_gb:.2f} GB"
             )
+
+    def maybe_init_retraction_backup_fence(self) -> None:
+        """Order host-pool retraction backups after the forwards queued before them,
+        and let them return before their copies end where page reuse follows the
+        forward stream."""
+        if get_disagg().disaggregation_decode_retraction_backup != "host_pool":
+            return
+        cache_controller = self.tree_cache.cache_controller
+        # HiCache already wires this fence.
+        if not self.enable_hierarchical_cache:
+            cache_controller.write_fence_stream = (
+                self.tp_worker.model_runner.forward_stream
+            )
+        # Without overlap, forwards run on the schedule stream, which the fence misses.
+        self.tree_cache.nonblocking_retraction_backup = (
+            self.enable_overlap
+            and self.token_to_kv_pool_allocator.frees_follow_forward_stream
+            and not any(
+                entry.host_pool.backup_needs_host_wait
+                for entry in self.tree_cache.host_pool_group.entries
+            )
+        )
+        logger.info(
+            "Host-pool retraction backups %s",
+            (
+                "return before their copies end"
+                if self.tree_cache.nonblocking_retraction_backup
+                else "wait for their copies on the host"
+            ),
+        )
 
     def emit_metrics_constants(self) -> None:
         if not get_observability().enable_metrics:
