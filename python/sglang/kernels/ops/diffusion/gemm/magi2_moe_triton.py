@@ -560,6 +560,8 @@ def magi2_moe_ranked_supported(
     the Gluon kernel on sm90 or the warp-specialized kernel on sm100."""
     if (
         device.type != "cuda"
+        # ROCm reports gfx94x/gfx95x as major 9, but both up GEMMs are NVIDIA-only.
+        or torch.version.hip is not None
         or head_dim % 64
         or head_dim > 256
         or (2 * intermediate_size) % 256
