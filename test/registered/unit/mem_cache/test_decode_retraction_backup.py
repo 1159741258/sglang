@@ -833,6 +833,16 @@ class TestDecodeRetractionBackup(CustomTestCase):
         )
         cache.cache_controller.write_fence_stream = forward_stream
         cache.nonblocking_retraction_backup = True
+        schedule_stream = allocate_distinct_stream(
+            torch.cuda,
+            (
+                forward_stream,
+                engine.device_to_host_stream,
+                engine.fenced_device_to_host_stream,
+                engine.host_to_device_stream,
+                engine.index_stream,
+            ),
+        )
 
         def back_up_two(step_n_cycles):
             # Ten tokens each: two earlier pages and the page step N writes.
@@ -863,6 +873,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 torch.cuda._sleep(step_n_cycles)
                 step_n = torch.cuda.current_stream().record_event()
             _diag("queued")
+            torch.cuda.set_stream(schedule_stream)
             backups = [cache.backup_kv_cache(admitted[0][0])]
             _diag("backup first", backups)
             if True:
@@ -898,6 +909,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
             _diag("earlier2 synced", backups)
             before_step_n = not step_n.query()
             torch.cuda.synchronize()
+            torch.cuda.set_stream(torch.cuda.default_stream())
             _diag("full sync", backups)
             for (req, source), backup in zip(admitted, backups):
                 cache.discard_kv_cache_backup(backup)
