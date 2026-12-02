@@ -987,6 +987,60 @@ class TestDecodeRetractionBackup(CustomTestCase):
             flush=True,
         )
         torch.cuda.synchronize()
+
+        def pure(label, cycles, prep_first=False, forward_waits=True):
+            tensors = {
+                name: torch.empty(12, dtype=torch.int64, device=self.device)
+                for name in ("sched", "index", "d2h", "fenced")
+            }
+            torch.cuda.synchronize()
+            with torch.cuda.stream(forward_stream):
+                torch.cuda._sleep(cycles)
+                spin = torch.cuda.current_stream().record_event()
+
+            def prep():
+                with torch.cuda.stream(schedule_stream):
+                    start = torch.cuda.current_stream().record_event()
+                with torch.cuda.stream(engine.index_stream):
+                    start.wait(engine.index_stream)
+                    return torch.cuda.current_stream().record_event()
+
+            prepared = prep() if prep_first else None
+            engine.fenced_device_to_host_stream.wait_stream(forward_stream)
+            if not prep_first:
+                prepared = prep()
+            with torch.cuda.stream(engine.fenced_device_to_host_stream):
+                prepared.wait(engine.fenced_device_to_host_stream)
+                tensors["fenced"].zero_()
+                finish = torch.cuda.Event(enable_timing=True)
+                finish.record()
+            if forward_waits:
+                forward_stream.wait_event(finish)
+            probes = {}
+            for name, stream in (
+                ("sched", schedule_stream),
+                ("index", engine.index_stream),
+                ("d2h", engine.device_to_host_stream),
+            ):
+                with torch.cuda.stream(stream):
+                    tensors[name].zero_()
+                    probes[name] = torch.cuda.current_stream().record_event()
+            _time.sleep(0.1 if cycles > 1 else 0)
+            print(
+                f"DIAG54289 pure {label} cycles={cycles} spin={spin.query()} "
+                f"prepared={prepared.query()} finish={finish.query()} "
+                f"{ {k: v.query() for k, v in probes.items()} }",
+                flush=True,
+            )
+            torch.cuda.synchronize()
+
+        for label, kwargs in (
+            ("base", {}),
+            ("prep_first", {"prep_first": True}),
+            ("no_forward_wait", {"forward_waits": False}),
+        ):
+            pure(label, 1, **kwargs)
+            pure(label, 1 << 30, **kwargs)
         self.assertTrue(slow)
 
     def _engine_and_fence(self):
