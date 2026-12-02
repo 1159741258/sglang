@@ -846,14 +846,33 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 )
                 admitted.append((req, source))
             torch.cuda.synchronize()
+            import time as _time
+
+            _t0 = _time.perf_counter()
+
+            def _diag(label, backups=()):
+                print(
+                    f"DIAG54289 cycles={step_n_cycles} "
+                    f"t={(_time.perf_counter() - _t0) * 1e3:.1f}ms {label} "
+                    f"step_n={step_n.query()} "
+                    f"events={[[e.query() for e in b.copy_events] for b in backups]}",
+                    flush=True,
+                )
+
             with torch.cuda.stream(forward_stream):
                 torch.cuda._sleep(step_n_cycles)
                 step_n = torch.cuda.current_stream().record_event()
-            backups = [cache.backup_kv_cache(req) for req, _ in admitted]
+            _diag("queued")
+            backups = []
+            for req, _ in admitted:
+                backups.append(cache.backup_kv_cache(req))
+                _diag(f"backup {req.rid}", backups)
             # The second backup's first copy holds its earlier pages.
             backups[1].copy_events[0].synchronize()
+            _diag("earlier2 synced", backups)
             before_step_n = not step_n.query()
             torch.cuda.synchronize()
+            _diag("full sync", backups)
             for (req, source), backup in zip(admitted, backups):
                 cache.discard_kv_cache_backup(backup)
                 env.allocator.free(source)
@@ -861,8 +880,45 @@ class TestDecodeRetractionBackup(CustomTestCase):
             return before_step_n
 
         # First launches sync the device: warm up.
+        print(
+            "DIAG54289 streams fwd/d2h/fenced/h2d/index/current",
+            [
+                s.cuda_stream
+                for s in (
+                    forward_stream,
+                    engine.device_to_host_stream,
+                    engine.fenced_device_to_host_stream,
+                    engine.host_to_device_stream,
+                    engine.index_stream,
+                    torch.cuda.current_stream(),
+                )
+            ],
+            flush=True,
+        )
         back_up_two(step_n_cycles=1)
-        self.assertTrue(back_up_two(step_n_cycles=1 << 30))
+        slow = back_up_two(step_n_cycles=1 << 30)
+        longer = back_up_two(step_n_cycles=1 << 32)
+        # A trivial kernel on the copy stream while the forward spins.
+        import time as _time
+
+        probe = torch.empty(12, dtype=torch.int64, device=self.device)
+        probe.zero_()
+        torch.cuda.synchronize()
+        _t0 = _time.perf_counter()
+        with torch.cuda.stream(forward_stream):
+            torch.cuda._sleep(1 << 30)
+            spin = torch.cuda.current_stream().record_event()
+        with torch.cuda.stream(engine.device_to_host_stream):
+            probe.zero_()
+            copied = torch.cuda.current_stream().record_event()
+        copied.synchronize()
+        print(
+            f"DIAG54289 trivial t={(_time.perf_counter() - _t0) * 1e3:.1f}ms "
+            f"spin_done={spin.query()} slow={slow} longer={longer}",
+            flush=True,
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(slow)
 
     def _engine_and_fence(self):
         engine = L2TransferEngine("kernel")
