@@ -1113,6 +1113,73 @@ class TestDecodeRetractionBackup(CustomTestCase):
         ):
             pure_engine(label, 1, **kwargs)
             pure_engine(label, 1 << 30, **kwargs)
+
+        def pure_manual_both(cycles, forward_waits="both", timing=False):
+            tensors = {
+                name: torch.empty(12, dtype=torch.int64, device=self.device)
+                for name in ("sched", "index", "d2h", "fenced", "earlier")
+            }
+            torch.cuda.synchronize()
+            with torch.cuda.stream(forward_stream):
+                torch.cuda._sleep(cycles)
+                spin = torch.cuda.current_stream().record_event()
+            torch.cuda.set_stream(schedule_stream)
+            finishes = []
+            for stream, after in (
+                (engine.device_to_host_stream, None),
+                (engine.fenced_device_to_host_stream, forward_stream),
+            ):
+                if after is not None:
+                    stream.wait_stream(after)
+                start = schedule_stream.record_event()
+                with torch.cuda.stream(engine.index_stream):
+                    start.wait(engine.index_stream)
+                    prepared = torch.cuda.current_stream().record_event()
+                with torch.cuda.stream(stream):
+                    prepared.wait(stream)
+                    if timing:
+                        torch.cuda.Event(enable_timing=True).record()
+                    tensors["earlier" if after is None else "fenced"].zero_()
+                    finish = torch.cuda.Event(enable_timing=timing)
+                    finish.record()
+                    finishes.append(finish)
+            waits = (
+                finishes
+                if forward_waits == "both"
+                else finishes[1:]
+                if forward_waits == "fenced"
+                else []
+            )
+            for finish in waits:
+                forward_stream.wait_event(finish)
+            probes = {}
+            for name, stream in (
+                ("sched", schedule_stream),
+                ("index", engine.index_stream),
+                ("d2h", engine.device_to_host_stream),
+            ):
+                with torch.cuda.stream(stream):
+                    tensors[name].zero_()
+                    probes[name] = torch.cuda.current_stream().record_event()
+            _time.sleep(0.1 if cycles > 1 else 0)
+            print(
+                f"DIAG54289 pure_manual_both waits={forward_waits} timing={timing} "
+                f"cycles={cycles} spin={spin.query()} "
+                f"finishes={[f.query() for f in finishes]} "
+                f"{ {k: v.query() for k, v in probes.items()} }",
+                flush=True,
+            )
+            torch.cuda.synchronize()
+            torch.cuda.set_stream(torch.cuda.default_stream())
+
+        for kwargs in (
+            {},
+            {"forward_waits": "fenced"},
+            {"forward_waits": "none"},
+            {"timing": True},
+        ):
+            pure_manual_both(1, **kwargs)
+            pure_manual_both(1 << 30, **kwargs)
         self.assertTrue(slow)
 
     def _engine_and_fence(self):
