@@ -863,10 +863,36 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 torch.cuda._sleep(step_n_cycles)
                 step_n = torch.cuda.current_stream().record_event()
             _diag("queued")
-            backups = []
-            for req, _ in admitted:
-                backups.append(cache.backup_kv_cache(req))
-                _diag(f"backup {req.rid}", backups)
+            backups = [cache.backup_kv_cache(admitted[0][0])]
+            _diag("backup first", backups)
+            if True:
+                # Probe each link of the second copy's chain while step N runs.
+                probe = torch.empty(12, dtype=torch.int64, device=self.device)
+                probes = {}
+                for name, stream in (
+                    ("d2h", engine.device_to_host_stream),
+                    ("index", engine.index_stream),
+                    ("current", torch.cuda.current_stream()),
+                ):
+                    with torch.cuda.stream(stream):
+                        probe.zero_()
+                        probes[name] = torch.cuda.current_stream().record_event()
+                noop = engine.submit_device_to_host(
+                    [L2Transfer(_LayoutHostPool(), None, probe, probe)]
+                )
+                probes["noop_submit"] = noop.finish_event
+                _time.sleep(0.1 if step_n_cycles > 1 else 0)
+                print(
+                    f"DIAG54289 probes t={(_time.perf_counter() - _t0) * 1e3:.1f}ms "
+                    f"step_n={step_n.query()} "
+                    f"{ {k: v.query() for k, v in probes.items()} }",
+                    flush=True,
+                )
+            backups.append(cache.backup_kv_cache(admitted[1][0]))
+            _diag("backup second", backups)
+            if step_n_cycles > 1:
+                _time.sleep(0.1)
+                _diag("backup second +100ms host", backups)
             # The second backup's first copy holds its earlier pages.
             backups[1].copy_events[0].synchronize()
             _diag("earlier2 synced", backups)
@@ -881,7 +907,11 @@ class TestDecodeRetractionBackup(CustomTestCase):
 
         # First launches sync the device: warm up.
         print(
-            "DIAG54289 streams fwd/d2h/fenced/h2d/index/current",
+            "DIAG54289 torch",
+            torch.__version__,
+            "hip",
+            torch.version.hip,
+            "streams fwd/d2h/fenced/h2d/index/current",
             [
                 s.cuda_stream
                 for s in (
