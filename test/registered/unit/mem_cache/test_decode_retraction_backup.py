@@ -874,7 +874,33 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 step_n = torch.cuda.current_stream().record_event()
             _diag("queued")
             torch.cuda.set_stream(schedule_stream)
-            backups = [cache.backup_kv_cache(admitted[0][0])]
+            marks = {}
+            _orig_submit = engine.submit_device_to_host
+            _submit_n = [0]
+
+            def _wrap_submit(transfers, after_stream=None):
+                n = _submit_n[0]
+                _submit_n[0] += 1
+                for name, stream in (
+                    ("sched", schedule_stream),
+                    ("index", engine.index_stream),
+                    ("d2h", engine.device_to_host_stream),
+                ):
+                    marks[f"{name}_before{n}"] = stream.record_event()
+                completion = _orig_submit(transfers, after_stream=after_stream)
+                for name, stream in (
+                    ("sched", schedule_stream),
+                    ("index", engine.index_stream),
+                    ("d2h", engine.device_to_host_stream),
+                ):
+                    marks[f"{name}_after{n}"] = stream.record_event()
+                return completion
+
+            engine.submit_device_to_host = _wrap_submit
+            try:
+                backups = [cache.backup_kv_cache(admitted[0][0])]
+            finally:
+                engine.submit_device_to_host = _orig_submit
             _diag("backup first", backups)
             if True:
                 # Probe each link of the second copy's chain while step N runs.
@@ -896,7 +922,8 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 print(
                     f"DIAG54289 probes t={(_time.perf_counter() - _t0) * 1e3:.1f}ms "
                     f"step_n={step_n.query()} "
-                    f"{ {k: v.query() for k, v in probes.items()} }",
+                    f"{ {k: v.query() for k, v in probes.items()} } "
+                    f"marks={ {k: v.query() for k, v in marks.items()} }",
                     flush=True,
                 )
             backups.append(cache.backup_kv_cache(admitted[1][0]))
