@@ -897,10 +897,30 @@ class TestDecodeRetractionBackup(CustomTestCase):
                 return completion
 
             engine.submit_device_to_host = _wrap_submit
+            _kernel_n = [0]
+            _orig_kernels = []
+            for entry in cache.host_pool_group.entries:
+                pool = entry.host_pool
+                orig = pool.backup_from_device_all_layer
+                _orig_kernels.append((pool, orig))
+
+                def _wrap_kernel(*args, _orig=orig, **kwargs):
+                    n = _kernel_n[0]
+                    _kernel_n[0] += 1
+                    marks[f"sched_kbefore{n}"] = schedule_stream.record_event()
+                    marks[f"index_kbefore{n}"] = engine.index_stream.record_event()
+                    result = _orig(*args, **kwargs)
+                    marks[f"sched_kafter{n}"] = schedule_stream.record_event()
+                    marks[f"index_kafter{n}"] = engine.index_stream.record_event()
+                    return result
+
+                pool.backup_from_device_all_layer = _wrap_kernel
             try:
                 backups = [cache.backup_kv_cache(admitted[0][0])]
             finally:
                 engine.submit_device_to_host = _orig_submit
+                for pool, orig in _orig_kernels:
+                    pool.backup_from_device_all_layer = orig
             _diag("backup first", backups)
             if True:
                 # Probe each link of the second copy's chain while step N runs.
@@ -1041,6 +1061,58 @@ class TestDecodeRetractionBackup(CustomTestCase):
         ):
             pure(label, 1, **kwargs)
             pure(label, 1 << 30, **kwargs)
+
+        def pure_engine(label, cycles, earlier=True):
+            indices = torch.arange(8, device=self.device)
+            tensors = {
+                name: torch.empty(12, dtype=torch.int64, device=self.device)
+                for name in ("sched", "index", "d2h")
+            }
+            torch.cuda.synchronize()
+            with torch.cuda.stream(forward_stream):
+                torch.cuda._sleep(cycles)
+                spin = torch.cuda.current_stream().record_event()
+            torch.cuda.set_stream(schedule_stream)
+            completions = []
+            if earlier:
+                completions.append(
+                    engine.submit_device_to_host(
+                        [L2Transfer(_LayoutHostPool(), None, indices, indices)]
+                    )
+                )
+            completions.append(
+                engine.submit_device_to_host(
+                    [L2Transfer(_LayoutHostPool(), None, indices, indices)],
+                    after_stream=forward_stream,
+                )
+            )
+            for completion in completions:
+                forward_stream.wait_event(completion.finish_event)
+            probes = {}
+            for name, stream in (
+                ("sched", schedule_stream),
+                ("index", engine.index_stream),
+                ("d2h", engine.device_to_host_stream),
+            ):
+                with torch.cuda.stream(stream):
+                    tensors[name].zero_()
+                    probes[name] = torch.cuda.current_stream().record_event()
+            _time.sleep(0.1 if cycles > 1 else 0)
+            print(
+                f"DIAG54289 pure_engine {label} cycles={cycles} spin={spin.query()} "
+                f"finishes={[c.finish_event.query() for c in completions]} "
+                f"{ {k: v.query() for k, v in probes.items()} }",
+                flush=True,
+            )
+            torch.cuda.synchronize()
+            torch.cuda.set_stream(torch.cuda.default_stream())
+
+        for label, kwargs in (
+            ("noop_both", {}),
+            ("noop_fenced_only", {"earlier": False}),
+        ):
+            pure_engine(label, 1, **kwargs)
+            pure_engine(label, 1 << 30, **kwargs)
         self.assertTrue(slow)
 
     def _engine_and_fence(self):
